@@ -1982,6 +1982,28 @@ func Test_ValidateRequestBody_Responses(t *testing.T) {
 	}
 }
 
+// validateRoutingStrategyForPath returns the strategy it resolved, which the PD prompt
+// check uses, and an empty string with an error.
+func TestValidateRoutingStrategyForPath_ReturnsResolvedStrategy(t *testing.T) {
+	for _, tc := range []struct {
+		path     string
+		strategy types.RoutingAlgorithm
+		want     string
+	}{
+		{PathCompletions, routing.RouterPD, "pd"},
+		{PathCompletions, "pd:1,least-request:1", "pd"},
+		{PathCompletions, "least-request:1,pd:1", "pd"},
+		{PathCompletions, routing.RouterLeastRequest, "least-request"},
+		{PathCompletions, "least-request:1,prefix-cache:2", "least-request:1,prefix-cache:2"},
+		{PathCompletions, routing.RouterNotSet, ""},
+		{PathEmbeddings, routing.RouterPD, ""},
+	} {
+		got, err := validateRoutingStrategyForPath(tc.path, tc.strategy, "")
+		require.Equal(t, tc.want, got, "%s %s", tc.path, tc.strategy)
+		require.Equal(t, tc.path == PathEmbeddings, err != nil, "%s %s", tc.path, tc.strategy)
+	}
+}
+
 func TestValidateRoutingStrategyForPath(t *testing.T) {
 	tests := []struct {
 		name      string
@@ -2205,7 +2227,7 @@ func TestValidateRoutingStrategyForPath(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			err := validateRoutingStrategyForPath(tt.path, tt.strategy, tt.engine)
+			_, err := validateRoutingStrategyForPath(tt.path, tt.strategy, tt.engine)
 			if tt.wantErr {
 				require.Error(t, err)
 				assert.Equal(t, tt.errString, err.Error())
@@ -3395,71 +3417,78 @@ func TestValidateRequestBodyWithMeta_NAndBestOf(t *testing.T) {
 }
 
 // Prompts are counted the way vLLM's renderer (prompt_to_seq) turns them into engine
-// requests, with "prompt" and "prompt_embeds" each counted up to 2.
-func TestCompletionPromptCount(t *testing.T) {
+// requests; "prompt" and "prompt_embeds" add up.
+func TestHasMultipleCompletionPrompts(t *testing.T) {
 	tests := []struct {
 		name   string
 		fields string
-		want   int
+		want   bool
 	}{
-		{"no prompt", ``, 0},
-		{"null prompt", `,"prompt":null`, 0},
-		{"empty list", `,"prompt":[]`, 0},
-		{"string", `,"prompt":"a b c"`, 1},
-		{"empty string", `,"prompt":""`, 1},
-		{"flat token IDs", `,"prompt":[1,2,3]`, 1},
-		{"flat token IDs with spaces", `,"prompt":[ 1 , 2 ]`, 1},
-		{"booleans are token IDs in Python", `,"prompt":[true,false]`, 1},
-		{"one-element string list", `,"prompt":["a b c"]`, 1},
-		{"one-element token-ID list", `,"prompt":[[1,2,3]]`, 1},
-		{"one empty token-ID list", `,"prompt":[[]]`, 1},
-		{"two strings", `,"prompt":["a","b"]`, 2},
-		{"three strings count up to 2", `,"prompt":["a","b","c"]`, 2},
-		{"two token-ID lists", `,"prompt":[[1,2],[3]]`, 2},
-		{"two strings with spaces", `,"prompt":[ "a" ,` + "\n" + `"b" ]`, 2},
-		{"separators inside the first string", `,"prompt":["a\",[\"b], c"]`, 1},
-		{"escaped backslash ends the first string", `,"prompt":["a\\","b"]`, 2},
-		{"prompt key inside another field", `,"extra":{"prompt":["a","b"]},"prompt":"c"`, 1},
-		{"last duplicate key wins", `,"prompt":["a","b"],"prompt":"c"`, 1},
-		{"last duplicate key wins, the other way", `,"prompt":"c","prompt":["a","b"]`, 2},
-		{"escaped key", `,"pro\u006dpt":["a","b"]`, 2},
-		{"one prompt embedding", `,"prompt_embeds":"AAAA"`, 1},
-		{"two prompt embeddings", `,"prompt_embeds":["AAAA","BBBB"]`, 2},
-		{"one-element embedding list", `,"prompt_embeds":["AAAA"]`, 1},
-		{"empty embedding list", `,"prompt":"a","prompt_embeds":[]`, 1},
-		{"null embeddings", `,"prompt":"a","prompt_embeds":null`, 1},
-		{"embedding and prompt", `,"prompt":"a","prompt_embeds":"AAAA"`, 2},
-		{"embedding and empty prompt", `,"prompt":"","prompt_embeds":"AAAA"`, 2},
-		{"embedding and token IDs", `,"prompt":[1,2],"prompt_embeds":["AAAA"]`, 2},
-		{"n is not a prompt count", `,"prompt":"a","n":4`, 1},
-		{"n does not change two prompts", `,"prompt":["a","b"],"n":4`, 2},
-		{"fields after a prompt list are read", `,"prompt":["a b c"],"prompt_embeds":"AAAA"`, 2},
-		{"fields after a token-ID list are read", `,"prompt":[1,2],"prompt":["a","b"]`, 2},
-		{"fields after an empty list are read", `,"prompt":[],"prompt_embeds":"AAAA"`, 1},
-		{"fields after null are read", `,"prompt":null,"prompt_embeds":"AAAA"`, 1},
+		{"no prompt", ``, false},
+		{"null prompt", `,"prompt":null`, false},
+		{"empty list", `,"prompt":[]`, false},
+		{"string", `,"prompt":"a b c"`, false},
+		{"empty string", `,"prompt":""`, false},
+		{"flat token IDs", `,"prompt":[1,2,3]`, false},
+		{"flat token IDs with spaces", `,"prompt":[ 1 , 2 ]`, false},
+		{"booleans are token IDs in Python", `,"prompt":[true,false]`, false},
+		{"one-element string list", `,"prompt":["a b c"]`, false},
+		{"one-element token-ID list", `,"prompt":[[1,2,3]]`, false},
+		{"one empty token-ID list", `,"prompt":[[]]`, false},
+		{"two strings", `,"prompt":["a","b"]`, true},
+		{"three strings", `,"prompt":["a","b","c"]`, true},
+		{"two token-ID lists", `,"prompt":[[1,2],[3]]`, true},
+		{"two strings with spaces", `,"prompt":[ "a" ,` + "\n" + `"b" ]`, true},
+		{"separators inside the first string", `,"prompt":["a\",[\"b], c"]`, false},
+		{"escaped backslash ends the first string", `,"prompt":["a\\","b"]`, true},
+		{"prompt key inside another field", `,"extra":{"prompt":["a","b"]},"prompt":"c"`, false},
+		{"last duplicate key wins", `,"prompt":["a","b"],"prompt":"c"`, false},
+		{"last duplicate key wins, the other way", `,"prompt":"c","prompt":["a","b"]`, true},
+		{"escaped key", `,"pro\u006dpt":["a","b"]`, true},
+		{"one prompt embedding", `,"prompt_embeds":"AAAA"`, false},
+		{"two prompt embeddings", `,"prompt_embeds":["AAAA","BBBB"]`, true},
+		{"one-element embedding list", `,"prompt_embeds":["AAAA"]`, false},
+		{"empty embedding list", `,"prompt":"a","prompt_embeds":[]`, false},
+		{"null embeddings", `,"prompt":"a","prompt_embeds":null`, false},
+		{"embedding and prompt", `,"prompt":"a","prompt_embeds":"AAAA"`, true},
+		{"embedding and empty prompt", `,"prompt":"","prompt_embeds":"AAAA"`, true},
+		{"embedding and token IDs", `,"prompt":[1,2],"prompt_embeds":["AAAA"]`, true},
+		{"n is not a prompt count", `,"prompt":"a","n":4`, false},
+		{"n does not change two prompts", `,"prompt":["a","b"],"n":4`, true},
+		{"fields after a prompt list are read", `,"prompt":["a b c"],"prompt_embeds":"AAAA"`, true},
+		{"fields after a token-ID list are read", `,"prompt":[1,2],"prompt":["a","b"]`, true},
+		{"fields after an empty list are read", `,"prompt":[],"prompt_embeds":["AAAA","BBBB"]`, true},
+		{"fields after null are read", `,"prompt":null,"prompt_embeds":["AAAA","BBBB"]`, true},
+		{"fields after a list of strings are read", `,"prompt":["a","b","c"],"prompt":["d"]`, false},
+		{"fields after a list of token-ID lists are read", `,"prompt":[[1,2],[3],[4,5]],"prompt":"c"`, false},
+		{"fields after a nested later element are read", `,"prompt":["a",["x","y"],"b"],"prompt":"c"`, false},
+		{"fields after an embedding list are read", `,"prompt_embeds":["AAAA","BBBB"],"prompt_embeds":["CCCC"]`, false},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, completionPromptCount([]byte(`{"model":"m1"`+tc.fields+`}`)))
+			require.Equal(t, tc.want, hasMultipleCompletionPrompts([]byte(`{"model":"m1"`+tc.fields+`}`)))
 		})
 	}
-	require.Equal(t, 0, completionPromptCount([]byte(`["a","b"]`)), "a body that is not an object holds no prompt")
+	require.False(t, hasMultipleCompletionPrompts([]byte(`["a","b"]`)), "a body that is not an object holds no prompt")
 }
 
-func TestCompletionPromptCountAllocatesNothing(t *testing.T) {
+func TestHasMultipleCompletionPromptsAllocatesNothing(t *testing.T) {
 	// An escaped key is the only case that allocates.
 	for _, prompt := range []string{
 		`"` + strings.Repeat("a", 64<<10) + `"`,
 		`[` + strings.TrimSuffix(strings.Repeat("7,", 16<<10), ",") + `]`,
 		`["` + strings.Repeat("a", 64<<10) + `"]`,
+		`["` + strings.Repeat("a", 32<<10) + `","` + strings.Repeat("a", 32<<10) + `"]`,
 		`["a\\","b"]`,
 	} {
 		body := []byte(`{"model":"m1","prompt":` + prompt + `,"max_tokens":8,"prompt_embeds":null}`)
-		require.Zero(t, testing.AllocsPerRun(100, func() { _ = completionPromptCount(body) }))
+		require.Zero(t, testing.AllocsPerRun(100, func() { _ = hasMultipleCompletionPrompts(body) }))
 	}
 }
 
-func TestIsPDMultiPromptCompletion(t *testing.T) {
+// The prompt check applies to PD, vLLM (or no engine label) and /v1/completions only,
+// and the endpoint check before it is unchanged.
+func TestUnsupportedRoutingResponse_PDPromptCount(t *testing.T) {
 	const two, one = `{"prompt":["a","b"]}`, `{"prompt":["a"]}`
 	tests := []struct {
 		name     string
@@ -3467,23 +3496,52 @@ func TestIsPDMultiPromptCompletion(t *testing.T) {
 		strategy types.RoutingAlgorithm
 		engine   string
 		body     string
-		want     bool
+		accepted bool
+		wantMsg  string
 	}{
-		{name: "pd, vllm, two prompts", path: PathCompletions, strategy: routing.RouterPD, engine: EngineVLLM, body: two, want: true},
-		{name: "pd, empty engine label is vllm", path: PathCompletions, strategy: routing.RouterPD, body: two, want: true},
-		{name: "multi-strategy resolving to pd", path: PathCompletions, strategy: "pd:1,least-request:1", body: two, want: true},
-		{name: "path with query string", path: PathCompletions + "?x=1", strategy: routing.RouterPD, body: two, want: true},
-		{name: "one prompt", path: PathCompletions, strategy: routing.RouterPD, body: one},
-		{name: "not pd", path: PathCompletions, strategy: routing.RouterLeastRequest, body: two},
-		{name: "multi-strategy without pd", path: PathCompletions, strategy: "least-request:1,prefix-cache:2", body: two},
-		{name: "no routing strategy", path: PathCompletions, strategy: routing.RouterNotSet, body: two},
-		{name: "sglang engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineSGLang, body: two},
-		{name: "trtllm engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineTRTLLM, body: two},
-		{name: "chat completions", path: PathChatCompletions, strategy: routing.RouterPD, body: two},
+		{name: "pd, vllm, two prompts", path: PathCompletions, strategy: routing.RouterPD, engine: EngineVLLM, body: two, wantMsg: pdMultiPromptMessage},
+		{name: "pd, empty engine label is vllm", path: PathCompletions, strategy: routing.RouterPD, body: two, wantMsg: pdMultiPromptMessage},
+		{name: "multi-strategy resolving to pd", path: PathCompletions, strategy: "pd:1,least-request:1", body: two, wantMsg: pdMultiPromptMessage},
+		{name: "path with query string", path: PathCompletions + "?x=1", strategy: routing.RouterPD, body: two, wantMsg: pdMultiPromptMessage},
+		{name: "one prompt", path: PathCompletions, strategy: routing.RouterPD, body: one, accepted: true},
+		{name: "not pd", path: PathCompletions, strategy: routing.RouterLeastRequest, body: two, accepted: true},
+		{name: "multi-strategy without pd", path: PathCompletions, strategy: "least-request:1,prefix-cache:2", body: two, accepted: true},
+		{name: "no routing strategy", path: PathCompletions, strategy: routing.RouterNotSet, body: two, accepted: true},
+		{name: "sglang engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineSGLang, body: two, accepted: true},
+		{name: "trtllm engine", path: PathCompletions, strategy: routing.RouterPD, engine: EngineTRTLLM, body: two, accepted: true},
+		{name: "chat completions", path: PathChatCompletions, strategy: routing.RouterPD, body: two, accepted: true},
+		{name: "unsupported endpoint keeps its error", path: PathEmbeddings, strategy: routing.RouterPD, body: two,
+			wantMsg: "routing strategy 'pd' is not supported for endpoint '/v1/embeddings'"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			require.Equal(t, tc.want, isPDMultiPromptCompletion(tc.path, tc.strategy, tc.engine, []byte(tc.body)))
+			resp := unsupportedRoutingResponse("req", tc.path, tc.strategy, tc.engine, []byte(tc.body))
+			if tc.accepted {
+				require.Nil(t, resp)
+				return
+			}
+			require.NotNil(t, resp)
+			imm := resp.GetImmediateResponse()
+			require.Equal(t, envoyTypePb.StatusCode_BadRequest, imm.GetStatus().GetCode())
+			var body struct {
+				Error struct {
+					Message string  `json:"message"`
+					Type    string  `json:"type"`
+					Param   *string `json:"param"`
+					Code    string  `json:"code"`
+				} `json:"error"`
+			}
+			require.NoError(t, json.Unmarshal([]byte(imm.GetBody()), &body))
+			require.Equal(t, tc.wantMsg, body.Error.Message)
+			require.Equal(t, util.ErrorTypeInvalidRequest, body.Error.Type)
+			require.Equal(t, ErrorCodeUnsupportedRoutingStrategy, body.Error.Code)
+			require.Equal(t, "true", immediateHeaderFromResponse(resp, HeaderErrorRouting))
+			if tc.wantMsg == pdMultiPromptMessage {
+				require.NotNil(t, body.Error.Param)
+				require.Equal(t, "prompt", *body.Error.Param)
+			} else {
+				require.Nil(t, body.Error.Param, "the endpoint error keeps a null param")
+			}
 		})
 	}
 }

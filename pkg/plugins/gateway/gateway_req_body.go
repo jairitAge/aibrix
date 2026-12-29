@@ -291,15 +291,20 @@ func buildRequestBodyResponse(headers []*configPb.HeaderValueOption, routingCtx 
 // unsupportedRoutingResponse returns the 400 response for a routing strategy that
 // cannot serve the request, or nil: the strategy does not support the endpoint
 // (validateRoutingStrategyForPath), or it is PD and the request is a vLLM
-// completions request with more than one prompt (isPDMultiPromptCompletion). It
-// runs before any pod is chosen, so neither a prefill nor a decode pod receives a
-// rejected request.
+// completions request with more than one prompt (hasMultipleCompletionPrompts). An
+// empty engine label is vLLM, as in validateRoutingStrategyForPath. It runs before
+// any pod is chosen, so neither a prefill nor a decode pod receives a rejected
+// request.
 func unsupportedRoutingResponse(requestID, requestPath string, strategy types.RoutingAlgorithm, engine string, body []byte) *extProcPb.ProcessingResponse {
-	if err := validateRoutingStrategyForPath(requestPath, strategy, engine); err != nil {
+	resolvedStrategy, err := validateRoutingStrategyForPath(requestPath, strategy, engine)
+	if err != nil {
 		klog.ErrorS(err, "unsupported routing strategy for endpoint", "requestID", requestID, "requestPath", requestPath, "routingStrategy", strategy)
 		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, err.Error(), util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "", HeaderErrorRouting, "true")
 	}
-	if isPDMultiPromptCompletion(requestPath, strategy, engine, body) {
+	if resolvedStrategy == string(routing.RouterPD) &&
+		pathWithoutQuery(requestPath) == PathCompletions &&
+		(engine == "" || engine == EngineVLLM) &&
+		hasMultipleCompletionPrompts(body) {
 		klog.ErrorS(nil, "PD routing rejected a completions request with more than one prompt", "requestID", requestID, "requestPath", requestPath, "routingStrategy", strategy)
 		return util.BuildErrorResponseWithType(envoyTypePb.StatusCode_BadRequest, pdMultiPromptMessage, util.ErrorTypeInvalidRequest, ErrorCodeUnsupportedRoutingStrategy, "prompt", HeaderErrorRouting, "true")
 	}
